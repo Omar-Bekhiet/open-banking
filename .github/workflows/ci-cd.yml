@@ -1,0 +1,74 @@
+# Pull request: test only. Push to main (including a merged PR): test, then deploy.
+# Deploy is skipped until you add these under
+# Settings > Secrets and variables > Actions > Variables:
+#   AWS_ROLE_ARN  the deploy role GitHub may use (no AWS keys are stored)
+#   APP_URL       your site, for example https://bank.example.com
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Unit tests
+        working-directory: gateway
+        run: |
+          pip install -r requirements-dev.txt
+          python -m pytest -v
+      - name: Start everything
+        run: docker compose up -d --build
+      - name: Smoke test
+        run: python smoke_test.py
+      - name: Show logs if something failed
+        if: failure()
+        run: docker compose logs
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && vars.AWS_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push images
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          for name in web gateway bank-a bank-b; do
+            docker build -t "$REGISTRY/ob-$name:latest" "./$name"
+            docker push "$REGISTRY/ob-$name:latest"
+          done
+      - name: Update ECS and wait
+        run: |
+          for service in ob-web-svc ob-api-svc; do
+            aws ecs update-service --cluster ob-cluster --service "$service" --force-new-deployment > /dev/null
+          done
+          aws ecs wait services-stable --cluster ob-cluster --services ob-web-svc ob-api-svc
+      - name: Smoke test the live site
+        run: python smoke_test.py "${{ vars.APP_URL }}"

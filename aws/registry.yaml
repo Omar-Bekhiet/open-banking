@@ -1,0 +1,15 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Open Banking project - image storage (ECR)
+Resources:
+  WebRepo:
+    Type: AWS::ECR::Repository
+    Properties: {RepositoryName: ob-web, EmptyOnDelete: true}
+  GatewayRepo:
+    Type: AWS::ECR::Repository
+    Properties: {RepositoryName: ob-gateway, EmptyOnDelete: true}
+  BankARepo:
+    Type: AWS::ECR::Repository
+    Properties: {RepositoryName: ob-bank-a, EmptyOnDelete: true}
+  BankBRepo:
+    Type: AWS::ECR::Repository
+    Properties: {RepositoryName: ob-bank-b, EmptyOnDelete: true}

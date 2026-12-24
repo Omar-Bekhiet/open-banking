@@ -1,0 +1,521 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Open Banking project - network, database, jump server, load balancer, ECS and IAM
+
+Parameters:
+  CertificateArn:
+    Type: String
+    Description: HTTPS certificate for the site
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: ob-key
+  SshCidr:
+    Type: String
+    Default: ""
+    Description: Who may SSH to the jump server, for example 1.2.3.4/32. Empty closes port 22.
+  GitHubOwner:
+    Type: String
+    Default: ""
+    Description: GitHub username. Empty skips the deploy role.
+  GitHubRepo:
+    Type: String
+    Default: open-banking
+  JumpAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Conditions:
+  SshOpen: !Not [!Equals [!Ref SshCidr, ""]]
+  UseGitHub: !Not [!Equals [!Ref GitHubOwner, ""]]
+
+Resources:
+  # ---------- Network: 2 public subnets, 2 private subnets, no NAT gateway ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: ob-vpc}]
+  Internet:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: ob-igw}]
+  InternetAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Internet}
+  PublicA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{Key: Name, Value: ob-public-a}]
+  PublicB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{Key: Name, Value: ob-public-b}]
+  PrivateA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.11.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{Key: Name, Value: ob-private-a}]
+  PrivateB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.12.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{Key: Name, Value: ob-private-b}]
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: ob-public}]
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetAttachment
+    Properties:
+      RouteTableId: !Ref PublicRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Internet
+  PublicARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicA, RouteTableId: !Ref PublicRoutes}
+  PublicBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicB, RouteTableId: !Ref PublicRoutes}
+
+  # ---------- Security groups: each layer only accepts the layer before it ----------
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: ob-alb-sg
+      GroupDescription: Load balancer - HTTPS from Cloudflare only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 173.245.48.0/20}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 103.21.244.0/22}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 103.22.200.0/22}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 103.31.4.0/22}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 141.101.64.0/18}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 108.162.192.0/18}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 190.93.240.0/20}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 188.114.96.0/20}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 197.234.240.0/22}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 198.41.128.0/17}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 162.158.0.0/15}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 104.16.0.0/13}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 104.24.0.0/14}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 172.64.0.0/13}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 131.0.72.0/22}
+  JumpSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: ob-jump-sg
+      GroupDescription: Jump server - SSH from one address
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: !If
+        - SshOpen
+        - [{IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref SshCidr}]
+        - !Ref AWS::NoValue
+  AppSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: ob-app-sg
+      GroupDescription: Containers - from load balancer and jump server
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref AlbSg}
+        - {IpProtocol: tcp, FromPort: 8000, ToPort: 8000, SourceSecurityGroupId: !Ref AlbSg}
+        - {IpProtocol: tcp, FromPort: 8000, ToPort: 8000, SourceSecurityGroupId: !Ref JumpSg}
+  DbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: ob-db-sg
+      GroupDescription: Database - from containers and jump server
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref AppSg}
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref JumpSg}
+
+  # ---------- Database: private, encrypted, password made and kept by AWS ----------
+  DbSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets
+      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
+  Db:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: ob-db
+      DBName: openbanking
+      Engine: postgres
+      EngineVersion: "16"
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: "20"
+      StorageType: gp2
+      StorageEncrypted: true
+      MultiAZ: false
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 1
+      MasterUsername: postgres
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref DbSubnets
+      VPCSecurityGroups: [!Ref DbSg]
+
+  # ---------- Jump server: the only way to reach the database ----------
+  Jump:
+    Type: AWS::EC2::Instance
+    DependsOn: PublicRoute
+    Properties:
+      ImageId: !Ref JumpAmi
+      InstanceType: t3.micro
+      KeyName: !Ref KeyName
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref PublicA
+          AssociatePublicIpAddress: true
+          GroupSet: [!Ref JumpSg]
+      Tags: [{Key: Name, Value: ob-jump}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          cat > /home/ec2-user/init.sql <<'SQL'
+          CREATE TABLE IF NOT EXISTS consents (
+              partner_id text NOT NULL,
+              bank_id    text NOT NULL,
+              account_id text NOT NULL,
+              created_at timestamptz NOT NULL DEFAULT now(),
+              PRIMARY KEY (partner_id, bank_id, account_id)
+          );
+
+          CREATE TABLE IF NOT EXISTS audit_log (
+              id         bigserial PRIMARY KEY,
+              created_at timestamptz NOT NULL DEFAULT now(),
+              partner_id text NOT NULL,
+              action     text NOT NULL,
+              bank_id    text NOT NULL,
+              account_id text NOT NULL,
+              status     integer NOT NULL
+          );
+          SQL
+          chown ec2-user:ec2-user /home/ec2-user/init.sql
+          dnf install -y postgresql16
+
+  # ---------- Load balancer: /api/* goes to the gateway, the rest to the page ----------
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: PublicRoute
+    Properties:
+      Name: ob-alb
+      Subnets: [!Ref PublicA, !Ref PublicB]
+      SecurityGroups: [!Ref AlbSg]
+  WebTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: ob-web-tg
+      VpcId: !Ref Vpc
+      TargetType: ip
+      Protocol: HTTP
+      Port: 80
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      TargetGroupAttributes: [{Key: deregistration_delay.timeout_seconds, Value: "15"}]
+  ApiTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: ob-api-tg
+      VpcId: !Ref Vpc
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8000
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      TargetGroupAttributes: [{Key: deregistration_delay.timeout_seconds, Value: "15"}]
+  Https:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Protocol: HTTPS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{CertificateArn: !Ref CertificateArn}]
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref WebTargets}]
+  ApiRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref Https
+      Priority: 1
+      Conditions: [{Field: path-pattern, Values: ["/api/*"]}]
+      Actions: [{Type: forward, TargetGroupArn: !Ref ApiTargets}]
+
+  # ---------- Containers ----------
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties: {ClusterName: ob-cluster}
+  WebLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /ecs/ob-web, RetentionInDays: 7}
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /ecs/ob-api, RetentionInDays: 7}
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ob-ecs-execution
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-db-password
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !GetAtt Db.MasterUserSecret.SecretArn
+  WebTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: ob-web
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: web
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/ob-web:latest"
+          PortMappings: [{ContainerPort: 80}]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WebLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: web
+  ApiTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: ob-api
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: gateway
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/ob-gateway:latest"
+          PortMappings: [{ContainerPort: 8000}]
+          Environment:
+            - {Name: DB_HOST, Value: !GetAtt Db.Endpoint.Address}
+            - {Name: DB_SSLMODE, Value: require}
+          Secrets:
+            - {Name: DB_PASSWORD, ValueFrom: !Sub "${Db.MasterUserSecret.SecretArn}:password::"}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ApiLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+        - Name: bank-a
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/ob-bank-a:latest"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ApiLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+        - Name: bank-b
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/ob-bank-b:latest"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ApiLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+  WebService:
+    Type: AWS::ECS::Service
+    DependsOn: Https
+    Properties:
+      ServiceName: ob-web-svc
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref WebTask
+      LaunchType: FARGATE
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration: {DeploymentCircuitBreaker: {Enable: true, Rollback: true}}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref PublicA, !Ref PublicB]
+          SecurityGroups: [!Ref AppSg]
+      LoadBalancers: [{ContainerName: web, ContainerPort: 80, TargetGroupArn: !Ref WebTargets}]
+  ApiService:
+    Type: AWS::ECS::Service
+    DependsOn: ApiRule
+    Properties:
+      ServiceName: ob-api-svc
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref ApiTask
+      LaunchType: FARGATE
+      DesiredCount: 2
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration: {DeploymentCircuitBreaker: {Enable: true, Rollback: true}}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref PublicA, !Ref PublicB]
+          SecurityGroups: [!Ref AppSg]
+      LoadBalancers: [{ContainerName: gateway, ContainerPort: 8000, TargetGroupArn: !Ref ApiTargets}]
+
+  # ---------- Team roles: one group and one user each, least privilege ----------
+  # Users start with no password. You set each one yourself in the IAM console.
+  FrontendGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: ob-frontend
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AWSCloudShellFullAccess]
+      Policies:
+        - PolicyName: web-service-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [ecs:DescribeServices, ecs:UpdateService]
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/ob-cluster/ob-web-svc"
+              - Effect: Allow
+                Action: [logs:DescribeLogStreams, logs:GetLogEvents, logs:FilterLogEvents]
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/ob-web:*"
+  FrontendUser:
+    Type: AWS::IAM::User
+    Properties: {UserName: ob-frontend-user, Groups: [!Ref FrontendGroup]}
+  BackendGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: ob-backend
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AWSCloudShellFullAccess]
+      Policies:
+        - PolicyName: api-service-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [ecs:DescribeServices, ecs:UpdateService]
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/ob-cluster/ob-api-svc"
+              - Effect: Allow
+                Action: [logs:DescribeLogStreams, logs:GetLogEvents, logs:FilterLogEvents]
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/ob-api:*"
+  BackendUser:
+    Type: AWS::IAM::User
+    Properties: {UserName: ob-backend-user, Groups: [!Ref BackendGroup]}
+  DbaGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: ob-dba
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AWSCloudShellFullAccess]
+      Policies:
+        - PolicyName: database-and-jump-server-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [rds:DescribeDBInstances, rds:RebootDBInstance]
+                Resource: !GetAtt Db.DBInstanceArn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !GetAtt Db.MasterUserSecret.SecretArn
+              - Effect: Allow
+                Action: [ec2:StartInstances, ec2:StopInstances]
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Jump}"
+              - Effect: Allow
+                Action: ec2:DescribeInstances   # AWS cannot limit this one to a single server
+                Resource: "*"
+  DbaUser:
+    Type: AWS::IAM::User
+    Properties: {UserName: ob-dba-user, Groups: [!Ref DbaGroup]}
+  SecurityGroupTeam:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: ob-security
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AWSCloudShellFullAccess
+        - arn:aws:iam::aws:policy/SecurityAudit
+        - arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess
+  SecurityUser:
+    Type: AWS::IAM::User
+    Properties: {UserName: ob-security-user, Groups: [!Ref SecurityGroupTeam]}
+
+  # ---------- GitHub Actions: short-lived access for one repo's main branch ----------
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: UseGitHub
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+  DeployRole:
+    Type: AWS::IAM::Role
+    Condition: UseGitHub
+    Properties:
+      RoleName: ob-github-deploy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Federated: !Ref GitHubProvider}
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:   # GitHub may or may not add ID numbers after the names
+                token.actions.githubusercontent.com:sub:
+                  - !Sub "repo:${GitHubOwner}/${GitHubRepo}:ref:refs/heads/main"
+                  - !Sub "repo:${GitHubOwner}@*/${GitHubRepo}@*:ref:refs/heads/main"
+      Policies:
+        - PolicyName: push-images-and-update-services
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/ob-*"
+              - Effect: Allow
+                Action: [ecs:UpdateService, ecs:DescribeServices]
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/ob-cluster/*"
+
+Outputs:
+  LoadBalancer:
+    Description: Point your Cloudflare CNAME here
+    Value: !GetAtt Alb.DNSName
+  JumpPublicIp:
+    Value: !GetAtt Jump.PublicIp
+  JumpPrivateIp:
+    Value: !GetAtt Jump.PrivateIp
+  DatabaseHost:
+    Value: !GetAtt Db.Endpoint.Address
+  DeployRoleArn:
+    Condition: UseGitHub
+    Description: Save as AWS_ROLE_ARN in GitHub
+    Value: !GetAtt DeployRole.Arn

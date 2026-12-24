@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open Banking demo</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font: 16px/1.5 system-ui, sans-serif; color: #1c2733; background: #f4f6f8; margin: 0; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 16px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 32px 0 8px; }
+  p { margin: 0 0 20px; color: #4d5b69; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin-bottom: 12px; }
+  label { display: grid; gap: 4px; font-weight: 600; flex: 1 1 200px; }
+  select, button { font: inherit; min-height: 44px; padding: 8px 14px; border-radius: 6px; border: 1px solid #8593a1; background: #fff; color: inherit; }
+  button { cursor: pointer; }
+  button.main { background: #14508c; border-color: #14508c; color: #fff; }
+  :focus-visible { outline: 3px solid #e09b1a; outline-offset: 2px; }
+  #result { background: #fff; border: 1px solid #ccd4db; border-radius: 6px; padding: 16px; min-height: 120px; }
+  #status { font-weight: 600; }
+  .good { color: #17693a; } .bad { color: #a32020; }
+  pre { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  small { color: #4d5b69; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; background: #fff; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid #dde3e8; white-space: nowrap; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Open Banking demo</h1>
+  <p>A partner app reading balances from two fake banks through one gateway. All data is made up.</p>
+  <div class="row">
+    <label>Account
+      <select id="account">
+        <option value="bank-a/1001">Bank A, account 1001</option>
+        <option value="bank-a/1002">Bank A, account 1002</option>
+        <option value="bank-b/2001">Bank B, account 2001</option>
+        <option value="bank-b/2002">Bank B, account 2002</option>
+      </select>
+    </label>
+  </div>
+  <div class="row">
+    <button class="main" id="balance">Get balance</button>
+    <button id="give">Give consent</button>
+    <button id="withdraw">Withdraw consent</button>
+  </div>
+  <div id="result" aria-live="polite">
+    <div id="status">Press Get balance. It is refused until the customer gives consent.</div>
+    <pre id="body"></pre>
+    <small id="server"></small>
+  </div>
+  <h2>Audit log (latest 10)</h2>
+  <div class="scroll"><table>
+    <thead><tr><th>Time</th><th>Action</th><th>Bank</th><th>Account</th><th>Status</th></tr></thead>
+    <tbody id="audit"></tbody>
+  </table></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const headers = { "X-Partner-Id": "demo-app", "Content-Type": "application/json" };
+
+async function call(method, path, body) {
+  try {
+    const reply = await fetch(path, { method, headers, body: body && JSON.stringify(body) });
+    const text = await reply.text();
+    let shown = text;
+    try { shown = JSON.stringify(JSON.parse(text), null, 2); } catch { shown = "The reply was not JSON."; }
+    $("status").textContent = `${method} ${path} returned ${reply.status}`;
+    $("status").className = reply.ok ? "good" : "bad";
+    $("body").textContent = shown;
+    $("server").textContent = "Answered by gateway copy: " + (reply.headers.get("X-Served-By") || "unknown");
+  } catch {
+    $("status").textContent = "Could not reach the gateway.";
+    $("status").className = "bad";
+    $("body").textContent = $("server").textContent = "";
+  }
+  loadAudit();
+}
+
+async function loadAudit() {
+  try {
+    const reply = await fetch("/api/audit");
+    if (!reply.ok) return;
+    $("audit").replaceChildren(...(await reply.json()).map(row => {
+      const tr = document.createElement("tr");
+      for (const value of [new Date(row.time).toLocaleTimeString(), row.action, row.bankId, row.accountId, row.status]) {
+        tr.insertCell().textContent = value;
+      }
+      return tr;
+    }));
+  } catch {}
+}
+
+const chosen = () => { const [bankId, accountId] = $("account").value.split("/"); return { bankId, accountId }; };
+$("balance").onclick = () => call("GET", `/api/accounts/${$("account").value}/balance`);
+$("give").onclick = () => call("POST", "/api/consents", chosen());
+$("withdraw").onclick = () => call("DELETE", "/api/consents", chosen());
+loadAudit();
+</script>
+</body>
+</html>
